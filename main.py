@@ -1,4 +1,5 @@
 import os
+import tempfile
 import threading
 import requests
 from kivy.app import App
@@ -13,26 +14,33 @@ from kivy.utils import platform
 API = "https://www.tikwm.com/api/"
 
 
-def save_dir():
-    if platform == "android":
-        from android.storage import primary_external_storage_path
-        d = os.path.join(primary_external_storage_path(), "Movies", "TikTok")
-    else:
-        d = os.path.expanduser("~/Videos/TikTok")
-    os.makedirs(d, exist_ok=True)
-    return d
+def tmp_dir():
+    return os.environ.get("ANDROID_PRIVATE") or tempfile.gettempdir()
 
 
-def scan_file(path):
-    if platform != "android":
-        return
-    try:
-        from jnius import autoclass
-        PA = autoclass("org.kivy.android.PythonActivity")
-        MSC = autoclass("android.media.MediaScannerConnection")
-        MSC.scanFile(PA.mActivity, [path], None, None)
-    except Exception:
-        pass
+def save_to_gallery(src, name):
+    # Android 10+: MediaStore, no storage permission needed
+    from jnius import autoclass
+    PA = autoclass("org.kivy.android.PythonActivity")
+    CV = autoclass("android.content.ContentValues")
+    VM = autoclass("android.provider.MediaStore$Video$Media")
+    MC = autoclass("android.provider.MediaStore$MediaColumns")
+    FIS = autoclass("java.io.FileInputStream")
+    FU = autoclass("android.os.FileUtils")
+    res = PA.mActivity.getContentResolver()
+    v = CV()
+    v.put(MC.DISPLAY_NAME, name)
+    v.put(MC.MIME_TYPE, "video/mp4")
+    v.put(MC.RELATIVE_PATH, "Movies/TikTok")
+    uri = res.insert(VM.EXTERNAL_CONTENT_URI, v)
+    if uri is None:
+        raise Exception("Could not create file in gallery")
+    out = res.openOutputStream(uri)
+    inp = FIS(src)
+    FU.copy(inp, out)
+    inp.close()
+    out.close()
+    return "Movies/TikTok/" + name
 
 
 def download_video(url):
@@ -44,13 +52,26 @@ def download_video(url):
     video_url = d.get("hdplay") or d.get("play")
     if video_url.startswith("/"):
         video_url = "https://www.tikwm.com" + video_url
-    path = os.path.join(save_dir(), "tiktok_%s.mp4" % d["id"])
+    name = "tiktok_%s.mp4" % d["id"]
+    if platform == "android":
+        path = os.path.join(tmp_dir(), name)
+    else:
+        folder = os.path.expanduser("~/Videos/TikTok")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
     with requests.get(video_url, stream=True, timeout=60) as v:
         v.raise_for_status()
         with open(path, "wb") as f:
             for chunk in v.iter_content(65536):
                 f.write(chunk)
-    scan_file(path)
+    if platform == "android":
+        try:
+            return save_to_gallery(path, name)
+        finally:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
     return path
 
 
@@ -67,7 +88,8 @@ class Root(BoxLayout):
         self.btn = Button(text="Download", size_hint_y=None, height=140, font_size="24sp")
         self.btn.bind(on_release=self.start)
         self.add_widget(self.btn)
-        self.status = Label(text="", font_size="16sp")
+        self.status = Label(text="", font_size="18sp", halign="center", valign="middle")
+        self.status.bind(size=lambda w, s: setattr(w, "text_size", (s[0] - 20, None)))
         self.add_widget(self.status)
 
     def start(self, *_):
@@ -81,8 +103,8 @@ class Root(BoxLayout):
 
     def work(self, link):
         try:
-            path = download_video(link)
-            self.done("Saved:\n" + path)
+            where = download_video(link)
+            self.done("Done! Saved in gallery:\n" + where)
         except Exception as e:
             self.done("Error: %s" % e)
 
@@ -94,10 +116,6 @@ class Root(BoxLayout):
 
 class TikApp(App):
     def build(self):
-        if platform == "android":
-            from android.permissions import request_permissions, Permission
-            request_permissions([Permission.WRITE_EXTERNAL_STORAGE,
-                                 Permission.READ_EXTERNAL_STORAGE])
         return Root()
 
 
